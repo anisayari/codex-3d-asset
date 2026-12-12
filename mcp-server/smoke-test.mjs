@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -96,10 +96,10 @@ function readGeneratedAssets(port) {
 }
 
 const viewerPort = await findFreePort();
-const smokeOutputDir = path.join(ROOT_DIR, "outputs", "smoke-test");
+mkdirSync(path.join(ROOT_DIR, "outputs"), { recursive: true });
+const smokeOutputDir = mkdtempSync(path.join(ROOT_DIR, "outputs", "smoke-test-"));
 const smokeAssetPath = path.join(smokeOutputDir, "smoke-test-knight.glb");
-mkdirSync(smokeOutputDir, { recursive: true });
-writeFileSync(smokeAssetPath, "");
+const modelPath = `/outputs/${path.basename(smokeOutputDir)}/smoke-test-knight.glb`;
 
 const transport = new StdioClientTransport({
   command: "node",
@@ -107,6 +107,7 @@ const transport = new StdioClientTransport({
   cwd: ROOT_DIR,
   env: {
     ...process.env,
+    TRIPO_API_KEY: "",
     CODEX_3D_ASSET_VIEWER_PORT: String(viewerPort),
   },
 });
@@ -116,31 +117,32 @@ const client = new Client({
   version: "0.1.0",
 });
 
-await client.connect(transport);
-
-const tools = await client.listTools();
-const tool = tools.tools.find((entry) => entry.name === "show_3d_asset_widget");
-if (!tool) {
-  throw new Error("show_3d_asset_widget tool not found");
-}
-
-const walletTool = tools.tools.find((entry) => entry.name === "get_tripo_wallet_balance");
-if (!walletTool) {
-  throw new Error("get_tripo_wallet_balance tool not found");
-}
-
-if (tool?._meta?.ui?.resourceUri !== "ui://widget/asset-preview-v1.html") {
-  throw new Error("Unexpected widget resource URI");
-}
-
-const health = await readHealth(viewerPort);
-if (health?.entryPath !== "/viewer/index.html") {
-  throw new Error("Viewer bootstrap did not expose the expected entry path");
-}
-
 try {
+  writeFileSync(smokeAssetPath, "", { flag: "wx" });
+  await client.connect(transport);
+
+  const tools = await client.listTools();
+  const tool = tools.tools.find((entry) => entry.name === "show_3d_asset_widget");
+  if (!tool) {
+    throw new Error("show_3d_asset_widget tool not found");
+  }
+
+  const walletTool = tools.tools.find((entry) => entry.name === "get_tripo_wallet_balance");
+  if (!walletTool) {
+    throw new Error("get_tripo_wallet_balance tool not found");
+  }
+
+  if (tool?._meta?.ui?.resourceUri !== "ui://widget/asset-preview-v1.html") {
+    throw new Error("Unexpected widget resource URI");
+  }
+
+  const health = await readHealth(viewerPort);
+  if (health?.entryPath !== "/viewer/index.html") {
+    throw new Error("Viewer bootstrap did not expose the expected entry path");
+  }
+
   const assetsPayload = await readGeneratedAssets(viewerPort);
-  const smokeAsset = assetsPayload?.assets?.find((asset) => asset.modelPath === "/outputs/smoke-test/smoke-test-knight.glb");
+  const smokeAsset = assetsPayload?.assets?.find((asset) => asset.modelPath === modelPath);
   if (!smokeAsset) {
     throw new Error("Viewer asset browser did not expose the generated smoke-test asset");
   }
@@ -160,7 +162,7 @@ try {
   const callResult = await client.callTool({
     name: "show_3d_asset_widget",
     arguments: {
-      viewerUrl: `http://127.0.0.1:${viewerPort}/viewer/index.html?model=/outputs/smoke-test/smoke-test-knight.glb`,
+      viewerUrl: `http://127.0.0.1:${viewerPort}/viewer/index.html?model=${modelPath}`,
       assetName: "Smoke Test Knight",
       format: "glb",
       autoFullscreen: true,
@@ -173,7 +175,7 @@ try {
   if (callResult?.structuredContent?.autoFullscreen !== true) {
     throw new Error("Widget tool did not keep autoFullscreen enabled by default");
   }
-  if (callResult?.structuredContent?.viewerUrl !== `http://127.0.0.1:${viewerPort}/viewer/index.html?model=/outputs/smoke-test/smoke-test-knight.glb`) {
+  if (callResult?.structuredContent?.viewerUrl !== `http://127.0.0.1:${viewerPort}/viewer/index.html?model=${modelPath}`) {
     throw new Error("Widget tool did not return the expected viewer URL");
   }
 
@@ -193,6 +195,6 @@ try {
     )
   );
 } finally {
-  await client.close();
+  await client.close().catch(() => {});
   rmSync(smokeOutputDir, { recursive: true, force: true });
 }

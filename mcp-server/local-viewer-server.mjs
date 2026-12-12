@@ -1,7 +1,8 @@
-import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
+import { createReadStream, lstatSync, readdirSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
+import { pipeline } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -22,6 +23,7 @@ const MIME_TYPES = new Map([
   [".jpeg", "image/jpeg"],
   [".jpg", "image/jpeg"],
   [".js", "text/javascript; charset=utf-8"],
+  [".mjs", "text/javascript; charset=utf-8"],
   [".json", "application/json; charset=utf-8"],
   [".obj", "text/plain; charset=utf-8"],
   [".png", "image/png"],
@@ -42,32 +44,35 @@ function getMimeType(filePath) {
   return MIME_TYPES.get(path.extname(filePath).toLowerCase()) || "application/octet-stream";
 }
 
-function toSafePathname(rawPathname) {
-  try {
-    return decodeURIComponent(rawPathname);
-  } catch {
-    return rawPathname;
-  }
-}
+const OUTPUT_EXTENSIONS = new Set([
+  ...PREVIEWABLE_EXTENSIONS,
+  ".bin", ".mtl", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ktx2", ".dds", ".tga", ".hdr", ".exr",
+]);
 
 function resolveFilePath(rawPathname) {
-  const pathname = toSafePathname(rawPathname);
-  const candidate = path.resolve(ROOT_DIR, `.${pathname}`);
-  const relative = path.relative(ROOT_DIR, candidate);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
+  let pathname;
+  try {
+    pathname = decodeURIComponent(rawPathname);
+  } catch {
     return null;
   }
-  if (!existsSync(candidate)) {
-    return null;
+  if (pathname === "/" || pathname === "/viewer/") pathname = "/viewer/index.html";
+  const parts = pathname.slice(1).split("/");
+  if (!pathname.startsWith("/") || parts.some(part =>
+    !part || part.startsWith(".") || /[\\:\x00-\x1f]/.test(part)
+  )) return null;
+
+  const viewerFile = pathname === "/viewer/index.html" || pathname === "/viewer/model-session.mjs";
+  const outputFile = parts[0] === "outputs" && OUTPUT_EXTENSIONS.has(path.extname(pathname).toLowerCase());
+  if (!viewerFile && !outputFile) return null;
+
+  let candidate = ROOT_DIR;
+  for (const part of parts) {
+    candidate = path.join(candidate, part);
+    const stat = lstatSync(candidate, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink()) return null;
   }
-  if (statSync(candidate).isDirectory()) {
-    const indexPath = path.join(candidate, "index.html");
-    if (!existsSync(indexPath)) {
-      return null;
-    }
-    return indexPath;
-  }
-  return candidate;
+  return statSync(candidate).isFile() ? candidate : null;
 }
 
 function toTitleCaseLabel(value) {
@@ -98,6 +103,7 @@ function listGeneratedAssets() {
 
   function walk(currentDir) {
     for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink() || entry.name.startsWith(".")) continue;
       const entryPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
         walk(entryPath);
@@ -105,13 +111,14 @@ function listGeneratedAssets() {
       }
 
       const ext = path.extname(entry.name).toLowerCase();
-      if (!PREVIEWABLE_EXTENSIONS.has(ext)) {
+      if (!entry.isFile() || !PREVIEWABLE_EXTENSIONS.has(ext)) {
         continue;
       }
 
-      const stat = statSync(entryPath);
+      const stat = lstatSync(entryPath, { throwIfNoEntry: false });
+      if (!stat?.isFile()) continue;
       const relativePath = path.relative(ROOT_DIR, entryPath).split(path.sep).join("/");
-      const modelPath = `/${relativePath}`;
+      const modelPath = "/" + relativePath.split("/").map(encodeURIComponent).join("/");
 
       assets.push({
         id: relativePath,
@@ -126,7 +133,7 @@ function listGeneratedAssets() {
     }
   }
 
-  if (existsSync(OUTPUT_DIR)) {
+  if (lstatSync(OUTPUT_DIR, { throwIfNoEntry: false })?.isDirectory()) {
     walk(OUTPUT_DIR);
   }
 
@@ -135,17 +142,34 @@ function listGeneratedAssets() {
     if (dateDiff !== 0) {
       return dateDiff;
     }
-    return left.fileName.localeCompare(right.fileName);
+    return left.relativePath.localeCompare(right.relativePath);
   });
 
   return assets;
 }
 
-await mkdir(OUTPUT_DIR, { recursive: true });
+export function serveViewer(request, response) {
+  response.setHeader("X-Content-Type-Options", "nosniff");
+  response.setHeader("Cache-Control", "no-store");
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    response.writeHead(405, { Allow: "GET, HEAD" });
+    response.end();
+    return;
+  }
+  try {
+    serve(new URL(request.url || "/", "http://localhost"), request, response);
+  } catch (error) {
+    if (response.headersSent) {
+      response.destroy();
+      return;
+    }
+    const status = error.code === "ENOENT" || error.code === "ENOTDIR" ? 404 : 400;
+    response.writeHead(status);
+    response.end();
+  }
+}
 
-const server = http.createServer(async (request, response) => {
-  const url = new URL(request.url || "/", `http://${request.headers.host || `${HOST}:${PORT}`}`);
-
+function serve(url, request, response) {
   if (url.pathname === "/__codex_3d_asset_health") {
     response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
     response.end(
@@ -174,7 +198,7 @@ const server = http.createServer(async (request, response) => {
     return;
   }
 
-  const targetPath = resolveFilePath(url.pathname === "/" ? "/viewer/index.html" : url.pathname);
+  const targetPath = resolveFilePath(url.pathname);
   if (!targetPath) {
     response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
     response.end("Not found");
@@ -186,7 +210,6 @@ const server = http.createServer(async (request, response) => {
     "Content-Type": getMimeType(targetPath),
     "Content-Length": fileStat.size,
     "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": "*",
   });
 
   if (request.method === "HEAD") {
@@ -194,14 +217,19 @@ const server = http.createServer(async (request, response) => {
     return;
   }
 
-  createReadStream(targetPath).pipe(response);
-});
+  pipeline(createReadStream(targetPath), response, (error) => {
+    if (error && error.code !== "ERR_STREAM_PREMATURE_CLOSE") log("Asset stream interrupted");
+  });
+}
 
-server.on("error", (error) => {
-  log(`server error: ${error instanceof Error ? error.message : String(error)}`);
-  process.exit(1);
-});
-
-server.listen(PORT, HOST, () => {
-  log(`serving ${ROOT_DIR} on http://${HOST}:${PORT}/viewer/index.html`);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await mkdir(OUTPUT_DIR, { recursive: true });
+  const server = http.createServer(serveViewer);
+  server.on("error", (error) => {
+    log(`server error: ${error.message}`);
+    process.exitCode = 1;
+  });
+  server.listen(PORT, HOST, () => {
+    log(`serving ${ROOT_DIR} on http://${HOST}:${PORT}/viewer/index.html`);
+  });
+}

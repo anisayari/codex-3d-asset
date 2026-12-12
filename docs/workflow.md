@@ -123,6 +123,12 @@ Recommended flow:
 - return the localhost URL as a Markdown link only when the widget tool is unavailable
 - if the conversion output is a zip, extract it first and preview the first supported asset inside
 
+The local server only exposes viewer files and supported models, textures
+and binary sidecars within `outputs/`. Hidden files and symbolic links are
+excluded. Use the catalog's encoded `modelPath` with `URL.searchParams.set`
+when a name contains spaces, % or #. Run `npm run check:viewer` to test the
+catalog, reads and preview switching offline with synthetic files.
+
 Practical note:
 
 - the widget is delivered through the plugin's local MCP server, not through Playwright

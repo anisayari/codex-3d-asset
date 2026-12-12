@@ -277,6 +277,7 @@
     </div>
 
     <script type="module">
+      import { createModelSession, disposeModel } from "/viewer/model-session.mjs";
       import * as THREE from "https://unpkg.com/three@0.172.0/build/three.module.js";
       import { OrbitControls } from "https://unpkg.com/three@0.172.0/examples/jsm/controls/OrbitControls.js";
       import { RoomEnvironment } from "https://unpkg.com/three@0.172.0/examples/jsm/environments/RoomEnvironment.js";
@@ -330,6 +331,7 @@
       grid.position.y = -0.0001;
       scene.add(grid);
 
+      const loadLatest = createModelSession();
       let currentRoot = null;
       let assets = [];
       let currentAssetPath = "";
@@ -355,13 +357,7 @@
       function clearModel() {
         if (!currentRoot) return;
         scene.remove(currentRoot);
-        currentRoot.traverse((node) => {
-          if (node.geometry) node.geometry.dispose?.();
-          if (node.material) {
-            const materials = Array.isArray(node.material) ? node.material : [node.material];
-            for (const material of materials) material.dispose?.();
-          }
-        });
+        disposeModel(currentRoot);
         currentRoot = null;
       }
 
@@ -506,8 +502,11 @@
       }
 
       async function refreshAssetBrowser(preferredPath = "") {
+        const pathBeforeRefresh = currentAssetPath;
         try {
           assets = await fetchAssets();
+          // A user selection made while scanning has priority over the poll.
+          if (currentAssetPath !== pathBeforeRefresh) preferredPath = currentAssetPath;
           const nextPath =
             preferredPath ||
             currentAssetPath ||
@@ -533,7 +532,7 @@
           overlayBodyEl.textContent = "The viewer could not fetch the generated asset list.";
           setSubtitle("The generated asset browser could not be refreshed.");
           setStatus("Failed to scan generated assets");
-          return preferredPath;
+          return currentAssetPath || preferredPath;
         }
       }
 
@@ -569,9 +568,9 @@
         setStatus(`Loading ${findAssetByPath(path)?.name || "selected asset"}`);
 
         const cleanPath = path.trim();
-        const lower = cleanPath.toLowerCase();
+        const lower = cleanPath.split(/[?#]/, 1)[0].toLowerCase();
 
-        try {
+        await loadLatest(async () => {
           let root;
 
           if (lower.endsWith(".glb") || lower.endsWith(".gltf")) {
@@ -590,14 +589,16 @@
             throw new Error("Unsupported file format for preview.");
           }
 
+          return root;
+        }, (root) => {
           currentRoot = root;
           scene.add(root);
           frameObject(root);
           setStatus(`Loaded ${findAssetByPath(cleanPath)?.name || "selected asset"}`);
-        } catch (error) {
+        }, (error) => {
           console.error(error);
           setStatus(`Failed to load model: ${error.message}`);
-        }
+        });
       }
 
       function selectAsset(modelPath) {

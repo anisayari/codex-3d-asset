@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
 import { after, test } from "node:test";
-import { createModelSession, disposeModel } from "../viewer/model-session.mjs";
+import { createModelSession, disposeModel, reconcileCatalog } from "../viewer/model-session.mjs";
 
 const root = await mkdtemp(path.join(tmpdir(), "viewer-test-"));
 after(() => rm(root, { recursive: true, force: true }));
@@ -93,4 +93,51 @@ test("dispose shared textures, materials and geometries exactly once", () => {
     visit({ geometry, material: [material] });
   } });
   assert.deepEqual(disposed.sort(), ["geometry", "material", "texture"]);
+});
+
+test("the viewer serves the pinned Three.js modules without publishing the package directory", async () => {
+  const pkg = path.join(root, "node_modules", "three");
+  await mkdir(path.join(pkg, "build"), { recursive: true });
+  await mkdir(path.join(pkg, "examples", "jsm", "loaders"), { recursive: true });
+  await writeFile(path.join(pkg, "build", "three.module.js"), "export const entry = true;");
+  await writeFile(path.join(pkg, "examples", "jsm", "loaders", "GLTFLoader.js"), "export class GLTFLoader {}");
+  await writeFile(path.join(pkg, "build", "unused.js"), "unused");
+  const entry = await request("/viewer/three/build/three.module.js");
+  assert.equal(entry.status, 200);
+  assert.match(entry.headers["Content-Type"], /^text\/javascript/);
+  assert.equal(entry.body, "export const entry = true;");
+  assert.equal((await request("/viewer/three/examples/jsm/loaders/GLTFLoader.js")).status, 200);
+  assert.equal((await request("/viewer/three/build/unused.js")).status, 404);
+  assert.equal((await request("/node_modules/three/build/three.module.js")).status, 404);
+  assert.equal(JSON.parse((await request("/__codex_3d_asset_health")).body).localThreeModules, true);
+});
+
+test("refresh tracks updated files, new direct links and removed selections", () => {
+  const a = { modelPath: "/outputs/a.obj", sizeBytes: 123, modifiedAt: "2025-01-02" };
+  const b = { ...a, modelPath: "/outputs/b.stl" };
+  const original = [a, b];
+  const check = next => reconcileCatalog(original, next, a.modelPath);
+  assert.deepEqual(check(structuredClone(original)), { path: a.modelPath, reload: false, changed: false });
+  assert.equal(check([b, a]).reload, false);
+  assert.equal(check([{ ...a, sizeBytes: 456 }, b]).reload, true);
+  assert.equal(check([{ ...a, modifiedAt: "2025-01-03" }, b]).reload, true);
+  assert.equal(check([b]).path, b.modelPath);
+  assert.equal(check([]).path, "");
+  assert.equal(reconcileCatalog([], [b], "").path, b.modelPath);
+  assert.equal(reconcileCatalog([], [b], a.modelPath).path, a.modelPath);
+  assert.equal(reconcileCatalog([], [a], a.modelPath).reload, true);
+});
+
+test("an empty catalog cancels an outstanding model and disposes its resources", async () => {
+  const select = createModelSession();
+  let release;
+  const deferred = new Promise(resolve => { release = resolve; });
+  let disposed = 0;
+  const shown = [];
+  const pending = select(() => deferred, root => shown.push(root), assert.fail);
+  select.cancel();
+  release({ traverse(visit) { visit({ geometry: { dispose() { disposed++; } } }); } });
+  await pending;
+  assert.equal(disposed, 1);
+  assert.deepEqual(shown, []);
 });

@@ -18,7 +18,7 @@ export function disposeModel(root) {
 
 export function createModelSession() {
   let generation = 0;
-  return async (load, show, fail) => {
+  const select = async (load, show, fail) => {
     const current = ++generation;
     try {
       const root = await load();
@@ -27,5 +27,21 @@ export function createModelSession() {
     } catch (error) {
       if (current === generation) fail(error);
     }
+  };
+  select.cancel = () => { generation++; };
+  return select;
+}
+
+// A direct link that has never been in the generated catalog remains valid.
+// A previously listed file that disappears must release the displayed model.
+export function reconcileCatalog(previous, next, selection) {
+  const prior = previous.find(asset => asset.modelPath === selection);
+  const selected = next.find(asset => asset.modelPath === selection);
+  const same = (left, right) => left?.modelPath === right.modelPath &&
+    left.modifiedAt === right.modifiedAt && left.sizeBytes === right.sizeBytes;
+  return {
+    path: (!selection || (prior && !selected)) ? next[0]?.modelPath || "" : selection,
+    reload: Boolean(selected && !same(prior, selected)),
+    changed: previous.length !== next.length || next.some((asset, index) => !same(previous[index], asset)),
   };
 }

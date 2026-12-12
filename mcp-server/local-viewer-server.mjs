@@ -12,6 +12,20 @@ const PORT = Number.parseInt(process.env.CODEX_3D_ASSET_VIEWER_PORT || "4174", 1
 const OUTPUT_DIR = path.join(ROOT_DIR, "outputs");
 const PREVIEWABLE_EXTENSIONS = new Set([".glb", ".gltf", ".fbx", ".obj", ".stl", ".usdz"]);
 
+// Serve only the module graph imported by this viewer. Keep the public
+// paths independent of the installation directory and deny other packages.
+const THREE_PREFIX = "/viewer/three/";
+const THREE_MODULES = new Set([
+  "build/three.module.js", "build/three.core.js",
+  "examples/jsm/controls/OrbitControls.js",
+  "examples/jsm/environments/RoomEnvironment.js",
+  "examples/jsm/loaders/GLTFLoader.js", "examples/jsm/loaders/FBXLoader.js",
+  "examples/jsm/loaders/OBJLoader.js", "examples/jsm/loaders/STLLoader.js",
+  "examples/jsm/loaders/USDZLoader.js", "examples/jsm/curves/NURBSCurve.js",
+  "examples/jsm/curves/NURBSUtils.js", "examples/jsm/libs/fflate.module.js",
+  "examples/jsm/utils/BufferGeometryUtils.js",
+]);
+
 const MIME_TYPES = new Map([
   [".css", "text/css; charset=utf-8"],
   [".fbx", "application/octet-stream"],
@@ -57,14 +71,18 @@ function resolveFilePath(rawPathname) {
     return null;
   }
   if (pathname === "/" || pathname === "/viewer/") pathname = "/viewer/index.html";
-  const parts = pathname.slice(1).split("/");
+  const moduleName = pathname.startsWith(THREE_PREFIX) ? pathname.slice(THREE_PREFIX.length) : "";
+  const threeFile = THREE_MODULES.has(moduleName);
+  const parts = threeFile
+    ? ["node_modules", "three", ...moduleName.split("/")]
+    : pathname.slice(1).split("/");
   if (!pathname.startsWith("/") || parts.some(part =>
     !part || part.startsWith(".") || /[\\:\x00-\x1f]/.test(part)
   )) return null;
 
   const viewerFile = pathname === "/viewer/index.html" || pathname === "/viewer/model-session.mjs";
   const outputFile = parts[0] === "outputs" && OUTPUT_EXTENSIONS.has(path.extname(pathname).toLowerCase());
-  if (!viewerFile && !outputFile) return null;
+  if (!viewerFile && !outputFile && !threeFile) return null;
 
   let candidate = ROOT_DIR;
   for (const part of parts) {
@@ -180,6 +198,7 @@ function serve(url, request, response) {
         rootDir: ROOT_DIR,
         outputDir: OUTPUT_DIR,
         entryPath: "/viewer/index.html",
+        localThreeModules: true,
       })
     );
     return;

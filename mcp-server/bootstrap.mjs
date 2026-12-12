@@ -33,6 +33,13 @@ function hasInstalledDependencies() {
     return false;
   }
 
+  // The viewer's import map and its transitive module list target this release.
+  try {
+    const installed = JSON.parse(readFileSync(path.join(NODE_MODULES_DIR, "three", "package.json"), "utf8"));
+    if (installed.version !== PACKAGE_JSON.dependencies.three) return false;
+  } catch {
+    return false;
+  }
   return Object.keys(PACKAGE_JSON.dependencies || {}).every((dependencyName) =>
     existsSync(path.join(NODE_MODULES_DIR, dependencyName))
   );
@@ -41,8 +48,8 @@ function hasInstalledDependencies() {
 function installDependencies() {
   const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
   const npmArgs = existsSync(path.join(ROOT_DIR, "package-lock.json"))
-    ? ["ci", "--no-fund", "--no-audit"]
-    : ["install", "--no-fund", "--no-audit"];
+    ? ["ci", "--ignore-scripts", "--no-fund", "--no-audit"]
+    : ["install", "--ignore-scripts", "--no-fund", "--no-audit"];
 
   log(`installing local MCP dependencies with "${npmCommand} ${npmArgs.join(" ")}"`);
   const result = spawnSync(npmCommand, npmArgs, {
@@ -119,11 +126,16 @@ function isPortFree(port) {
   });
 }
 
+function matchesViewer(health) {
+  // A detached instance from an earlier plugin release only knows the CDN page.
+  return health?.ok && health.rootDir === VIEWER_ROOT && health.localThreeModules === true;
+}
+
 async function resolveViewerPort() {
   for (let offset = 0; offset <= PORT_SCAN_LIMIT; offset += 1) {
     const candidate = DEFAULT_PORT + offset;
     const health = await readHealth(candidate);
-    if (health?.ok && health.rootDir === VIEWER_ROOT) {
+    if (matchesViewer(health)) {
       return { port: candidate, alreadyRunning: true };
     }
     if (await isPortFree(candidate)) {
@@ -182,7 +194,7 @@ async function ensureViewerServer() {
     spawnViewerServer(port);
     for (let attempt = 0; attempt < 30; attempt += 1) {
       const health = await readHealth(port);
-      if (health?.ok && health.rootDir === VIEWER_ROOT) {
+      if (matchesViewer(health)) {
         writeRuntimeFile(port);
         return port;
       }

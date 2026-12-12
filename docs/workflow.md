@@ -123,11 +123,22 @@ Recommended flow:
 - return the localhost URL as a Markdown link only when the widget tool is unavailable
 - if the conversion output is a zip, extract it first and preview the first supported asset inside
 
-The local server only exposes viewer files and supported models, textures
-and binary sidecars within `outputs/`. Hidden files and symbolic links are
-excluded. Use the catalog's encoded `modelPath` with `URL.searchParams.set`
+The plugin bootstrap installs the locked Three.js release alongside the MCP
+dependencies. After installation, the viewer can load local models without a
+CDN connection. For glTF, keep each referenced buffer or texture alongside
+the model at the relative path specified in its file. Remote model dependencies
+still require access to their source.
+
+The local server exposes the viewer, the specific Three.js modules it imports,
+and supported models, textures and binary sidecars within `outputs/`. Hidden
+files, symbolic links and unrelated package files are excluded. Use the catalog's encoded `modelPath` with `URL.searchParams.set`
 when a name contains spaces, % or #. Run `npm run check:viewer` to test the
 catalog, reads and preview switching offline with synthetic files.
+
+The viewer checks the catalog every eight seconds. Replacing the selected
+file with a different size or modification time reloads it. Deleting the
+selected file opens the next available asset or clears the preview. If a
+scan fails, the current preview stays available while the viewer retries.
 
 Practical note:
 

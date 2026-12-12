@@ -11,7 +11,8 @@
     <script type="importmap">
       {
         "imports": {
-          "three": "https://unpkg.com/three@0.172.0/build/three.module.js"
+          "three": "/viewer/three/build/three.module.js",
+          "three/addons/": "/viewer/three/examples/jsm/"
         }
       }
     </script>
@@ -101,7 +102,7 @@
       .status {
         color: var(--muted);
         font-size: 12px;
-        white-space: nowrap;
+        overflow-wrap: anywhere;
         align-self: center;
       }
 
@@ -225,6 +226,7 @@
       }
 
       .overlay strong {
+        overflow-wrap: anywhere;
         color: var(--text);
       }
 
@@ -264,7 +266,7 @@
           </select>
           <button id="refreshAssetsButton" type="button">Refresh</button>
         </div>
-        <div id="status" class="status">Waiting for model</div>
+        <div id="status" class="status" role="status">Waiting for model</div>
       </div>
       <div id="assetStrip" class="asset-strip hidden"></div>
       <div id="assetEmpty" class="asset-empty hidden">No generated 3D assets found yet. This viewer keeps checking automatically.</div>
@@ -277,15 +279,15 @@
     </div>
 
     <script type="module">
-      import { createModelSession, disposeModel } from "/viewer/model-session.mjs";
-      import * as THREE from "https://unpkg.com/three@0.172.0/build/three.module.js";
-      import { OrbitControls } from "https://unpkg.com/three@0.172.0/examples/jsm/controls/OrbitControls.js";
-      import { RoomEnvironment } from "https://unpkg.com/three@0.172.0/examples/jsm/environments/RoomEnvironment.js";
-      import { GLTFLoader } from "https://unpkg.com/three@0.172.0/examples/jsm/loaders/GLTFLoader.js";
-      import { FBXLoader } from "https://unpkg.com/three@0.172.0/examples/jsm/loaders/FBXLoader.js";
-      import { OBJLoader } from "https://unpkg.com/three@0.172.0/examples/jsm/loaders/OBJLoader.js";
-      import { STLLoader } from "https://unpkg.com/three@0.172.0/examples/jsm/loaders/STLLoader.js";
-      import { USDZLoader } from "https://unpkg.com/three@0.172.0/examples/jsm/loaders/USDZLoader.js";
+      import { createModelSession, disposeModel, reconcileCatalog } from "/viewer/model-session.mjs";
+      import * as THREE from "three";
+      import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+      import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+      import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+      import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
+      import { OBJLoader } from "three/addons/loaders/OBJLoader.js";
+      import { STLLoader } from "three/addons/loaders/STLLoader.js";
+      import { USDZLoader } from "three/addons/loaders/USDZLoader.js";
 
       const container = document.getElementById("viewer");
       const statusEl = document.getElementById("status");
@@ -335,6 +337,8 @@
       let currentRoot = null;
       let assets = [];
       let currentAssetPath = "";
+      let latestScan = 0;
+      let scanFailed = false;
 
       function setStatus(message) {
         statusEl.textContent = message;
@@ -351,7 +355,7 @@
         camera.updateProjectionMatrix();
       }
 
-      window.addEventListener("resize", resize);
+      new ResizeObserver(resize).observe(container);
       resize();
 
       function clearModel() {
@@ -438,6 +442,7 @@
           const button = document.createElement("button");
           button.type = "button";
           button.className = "asset-tile";
+          button.setAttribute("aria-pressed", String(asset.modelPath === selectedPath));
           if (asset.modelPath === selectedPath) {
             button.classList.add("active");
           }
@@ -498,42 +503,65 @@
           throw new Error("Failed to fetch generated assets.");
         }
         const payload = await response.json();
-        return Array.isArray(payload?.assets) ? payload.assets : [];
+        if (!Array.isArray(payload?.assets) ||
+            payload.assets.some(asset => typeof asset?.modelPath !== "string" || !asset.modelPath)) {
+          throw new Error("Invalid generated asset catalog.");
+        }
+        return payload.assets;
       }
 
-      async function refreshAssetBrowser(preferredPath = "") {
-        const pathBeforeRefresh = currentAssetPath;
+      async function refreshAssetBrowser(manual = false) {
+        const scan = ++latestScan;
+        let next;
         try {
-          assets = await fetchAssets();
-          // A user selection made while scanning has priority over the poll.
-          if (currentAssetPath !== pathBeforeRefresh) preferredPath = currentAssetPath;
-          const nextPath =
-            preferredPath ||
-            currentAssetPath ||
-            new URLSearchParams(window.location.search).get("model") ||
-            assets[0]?.modelPath ||
-            "";
-
-          renderAssetSelect(nextPath);
-          renderAssetStrip(nextPath);
-          updateOverlay(nextPath);
-          return nextPath;
-        } catch (error) {
-          console.error(error);
-          assetSelectEl.replaceChildren();
-          const option = document.createElement("option");
-          option.value = "";
-          option.textContent = "Failed to load generated assets";
-          assetSelectEl.appendChild(option);
-          assetSelectEl.disabled = true;
-          assetStripEl.classList.add("hidden");
-          assetEmptyEl.classList.remove("hidden");
-          overlayTitleEl.textContent = "Asset browser unavailable";
-          overlayBodyEl.textContent = "The viewer could not fetch the generated asset list.";
-          setSubtitle("The generated asset browser could not be refreshed.");
+          next = await fetchAssets();
+        } catch {
+          if (scan !== latestScan) return;
+          scanFailed = true;
+          if (!currentAssetPath && initialModel) selectAsset(initialModel);
+          if (!currentAssetPath) {
+            renderAssetSelect("");
+            renderAssetStrip("");
+            assetEmptyEl.textContent = "The generated asset list is unavailable. Retrying automatically.";
+          }
+          setSubtitle("Could not refresh the asset list. Retrying automatically.");
           setStatus("Failed to scan generated assets");
-          return currentAssetPath || preferredPath;
+          return;
         }
+        // Read the selection after the response. A click during the scan wins.
+        if (scan !== latestScan) return;
+        const { path, reload, changed } = reconcileCatalog(assets, next, currentAssetPath || initialModel);
+        const recover = scanFailed;
+        scanFailed = false;
+        initialModel = "";
+        assets = next;
+        if (path && (path !== currentAssetPath || reload || (manual && !currentRoot))) {
+          selectAsset(path);
+          return;
+        }
+        if (!path) {
+          if (currentAssetPath) {
+            loadLatest.cancel();
+            clearModel();
+            currentAssetPath = "";
+            const url = new URL(window.location.href);
+            url.searchParams.delete("model");
+            window.history.replaceState({}, "", url);
+          }
+          renderAssetSelect("");
+          renderAssetStrip("");
+          updateOverlay("");
+          assetEmptyEl.textContent = "No generated 3D assets found yet. This viewer keeps checking automatically.";
+          setStatus("Waiting for generated assets");
+          return;
+        }
+        // Leave the active dropdown and keyboard focus alone on an unchanged poll.
+        if (changed || recover) {
+          renderAssetSelect(path);
+          renderAssetStrip(path);
+          updateOverlay(path);
+        }
+        if (currentRoot && (manual || recover || changed)) setStatus("Generated assets refreshed");
       }
 
       function frameObject(object3d) {
@@ -621,62 +649,11 @@
       }
       animate();
 
-      const params = new URLSearchParams(window.location.search);
-      const initialModel = params.get("model") || "";
-
-      const resolvedInitialModel = await refreshAssetBrowser(initialModel);
-      if (resolvedInitialModel) {
-        selectAsset(resolvedInitialModel);
-      } else {
-        setStatus("Waiting for generated assets");
-      }
-
-      assetSelectEl.addEventListener("change", () => {
-        if (!assetSelectEl.value) {
-          return;
-        }
-        selectAsset(assetSelectEl.value);
-      });
-
-      refreshAssetsButtonEl.addEventListener("click", async () => {
-        const preservedSelection = currentAssetPath || assetSelectEl.value;
-        const nextPath = await refreshAssetBrowser(preservedSelection);
-        if (nextPath && nextPath !== currentAssetPath) {
-          selectAsset(nextPath);
-          return;
-        }
-        if (nextPath) {
-          renderAssetSelect(nextPath);
-          renderAssetStrip(nextPath);
-          updateOverlay(nextPath);
-          setStatus("Generated assets refreshed");
-        } else {
-          setStatus("Waiting for generated assets");
-        }
-      });
-
-      window.setInterval(async () => {
-        const preservedSelection = currentAssetPath || assetSelectEl.value;
-        const previousCount = assets.length;
-        const nextPath = await refreshAssetBrowser(preservedSelection);
-
-        if (nextPath && nextPath !== currentAssetPath) {
-          selectAsset(nextPath);
-          return;
-        }
-
-        if (!nextPath) {
-          setStatus("Watching for generated assets");
-          return;
-        }
-
-        renderAssetSelect(nextPath);
-        renderAssetStrip(nextPath);
-        updateOverlay(nextPath);
-        if (assets.length !== previousCount) {
-          setStatus(`Asset list updated: ${assets.length} available`);
-        }
-      }, ASSET_POLL_INTERVAL_MS);
+      let initialModel = new URLSearchParams(window.location.search).get("model") || "";
+      assetSelectEl.addEventListener("change", () => selectAsset(assetSelectEl.value));
+      refreshAssetsButtonEl.addEventListener("click", () => refreshAssetBrowser(true));
+      await refreshAssetBrowser();
+      window.setInterval(() => refreshAssetBrowser(), ASSET_POLL_INTERVAL_MS);
     </script>
   </body>
 </html>
